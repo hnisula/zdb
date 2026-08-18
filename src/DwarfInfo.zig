@@ -66,7 +66,7 @@ pub fn init(io: std.Io, gpa: std.mem.Allocator, binary_path: []const u8) !DwarfI
     const dwarf = if (elf.dwarf) |*dwarf| dwarf else {
         return error.NoDwarf;
     };
-    try dwarf.open(gpa, builtin.cpu.arch.endian());
+    try dwarf.open(gpa, .{});
     var dwarf_info: DwarfInfo = .{
         .elf = elf,
         .gpa = gpa,
@@ -75,7 +75,7 @@ pub fn init(io: std.Io, gpa: std.mem.Allocator, binary_path: []const u8) !DwarfI
         .cus = &.{},
     };
 
-    const dies = dwarf.sections[@intFromEnum(SectionId.debug_info)].?.data;
+    const dies = dwarf.sections.get(.debug_info).slice orelse return DwarfError.MissingDebugInfo;
     var offset: usize = 0;
     var cus: std.ArrayList(Cu) = .empty;
 
@@ -196,8 +196,8 @@ const Cursor = struct {
     }
 };
 
-fn getSection(dwarf: *std.debug.Dwarf, section_id: SectionId) ?[]const u8 {
-    return dwarf.sections[@intFromEnum(section_id)].?.data;
+fn getSection(dwarf: *std.debug.Dwarf, section_id: std.debug.Dwarf.Section.Id) ?[]const u8 {
+    return dwarf.sections.get(section_id).slice;
 }
 
 const AbbrevAttr = struct {
@@ -244,7 +244,7 @@ fn readAbbrevEntry(self: *DwarfInfo, scratch: *std.ArrayList(AbbrevAttr), cursor
         if (attr == 0 and form_raw == 0) {
             break;
         }
-        const form: Form = @enumFromInt(form_raw);
+        const form: Form = @fromBackingInt(@intCast(form_raw));
         if (form == Form.implicit_const) {
             implicit_const = cursor.readSleb128();
         }
@@ -267,7 +267,7 @@ fn readAbbrevEntry(self: *DwarfInfo, scratch: *std.ArrayList(AbbrevAttr), cursor
 fn getOrParseAbbrevs(self: *DwarfInfo, table: u64) !*std.AutoHashMapUnmanaged(u64, Abbrev) {
     const result = try self.abbrevs.getOrPut(self.arena.allocator(), table);
     if (!result.found_existing) {
-        const debug_abbrev = self.elf.dwarf.?.sections[@intFromEnum(SectionId.debug_abbrev)].?.data;
+        const debug_abbrev = self.elf.dwarf.?.sections.get(.debug_abbrev).slice orelse return DwarfError.MissingDebugInfo;
         result.value_ptr.* = .empty;
         var cursor: Cursor = .{ .data = debug_abbrev, .offset = @intCast(table) };
         try self.readAbbrevs(result.value_ptr, &cursor);
@@ -363,6 +363,7 @@ const Die = struct {
 const DwarfError = error{
     Unknown,
     Unsupported,
+    MissingDebugInfo,
 };
 
 fn readDie(
@@ -496,6 +497,7 @@ const CuAttrs = struct {
     addr_base: ?u64 = null,
     low_pc: ?u64 = null,
     stmt_list: ?u64 = null,
+    comp_dir: ?[]const u8 = null,
 };
 
 fn getCuBaseAttrs(die: *const Die) CuAttrs {
@@ -512,6 +514,8 @@ fn getCuBaseAttrs(die: *const Die) CuAttrs {
             cu_attrs.low_pc = attr.value.ref_offset;
         } else if (attr.attr == AT.stmt_list) {
             cu_attrs.stmt_list = attr.value.ref_offset;
+        } else if (attr.attr == AT.comp_dir) {
+            cu_attrs.comp_dir = attr.value.str;
         }
     }
 
@@ -583,7 +587,7 @@ fn resolveRanges(self: *DwarfInfo, cu: *const Cu, attrs: []const Attribute) ![]c
 
 // Handles the DWARF 5+ .debug_rnglists
 fn readRangeListNew(self: *DwarfInfo, cu: *const Cu, cursor: *Cursor) ![]const model.AddrRange {
-    const debug_addr = if (self.elf.dwarf.?.sections[@intFromEnum(SectionId.debug_addr)]) |section| section.data else null;
+    const debug_addr = self.elf.dwarf.?.sections.get(.debug_addr).slice;
     var range_scratch: std.ArrayList(model.AddrRange) = .empty;
     defer range_scratch.deinit(self.gpa);
     var base = cu.attrs.low_pc;
@@ -749,14 +753,19 @@ fn readLineProgHeader(arena: std.mem.Allocator, cu: *const Cu, cursor: *Cursor) 
     };
 }
 
-fn readLineProgDirsOld(header: *const LineProgHeader, arena: std.mem.Allocator, cursor: *Cursor) ![]LineProgPath {
+fn readLineProgDirsOld(header: *const LineProgHeader, arena: std.mem.Allocator, cursor: *Cursor, comp_dir: []const u8) ![]LineProgPath {
     std.debug.assert(header.version < 5);
     var dirs: std.ArrayList(LineProgPath) = .empty;
     defer dirs.deinit(arena);
+
+    // dir table entries are 1-based indexes but 0 is refers to comp_dir
+    try dirs.append(arena, .{ .path = comp_dir });
+
     while (cursor.peekByte() != 0) {
         const dir = cursor.sliceTo(0);
         try dirs.append(arena, .{ .path = dir });
     }
+    _ = cursor.skip(1); // To consume the read byte when it was 0
     return try dirs.toOwnedSlice(arena);
 }
 
@@ -766,16 +775,18 @@ const LineProgPath = struct {
 };
 
 fn readLineProgFilesOld(header: *const LineProgHeader, arena: std.mem.Allocator, cursor: *Cursor) ![]LineProgPath {
-    std.debug.assert(header.version >= 5);
+    std.debug.assert(header.version < 5);
     var files: std.ArrayList(LineProgPath) = .empty;
     defer files.deinit(arena);
     while (cursor.peekByte() != 0) {
         const filename = cursor.sliceTo(0);
-        const dir_idx = cursor.readUleb128() - 1; // - 1 because it's 1-based indices
+        const dir_idx = cursor.readUleb128();
         _ = cursor.readUleb128();
         _ = cursor.readUleb128();
         try files.append(arena, .{ .path = filename, .dir_idx = dir_idx });
     }
+    _ = cursor.skip(1); // To consume the read byte when it was 0
+
     return try files.toOwnedSlice(arena);
 }
 
@@ -792,7 +803,7 @@ fn readLineProgPathsNew(arena: std.mem.Allocator, cursor: *Cursor, cu_header: *c
     for (0..@intCast(format_entry_count)) |i| {
         const type_code = cursor.readUleb128();
         const form_code = cursor.readUleb128();
-        format_entries[i] = .{ .content_type = @enumFromInt(type_code), .form = @enumFromInt(form_code) };
+        format_entries[i] = .{ .content_type = @fromBackingInt(@intCast(type_code)), .form = @fromBackingInt(@intCast(form_code)) };
     }
 
     const entry_count = cursor.readUleb128();
@@ -902,17 +913,28 @@ const LineProgLine = struct {
 };
 
 // NOTE: The cursor used here MUST have its offset relative to the start of the line program header for `program_end` to be correct
-fn executeLineProg(header: *const LineProgHeader, cu: *const Cu, gpa: std.mem.Allocator, arena: std.mem.Allocator, cursor: *Cursor, dirs: []const LineProgPath, files: []const LineProgPath) ![]LineProgLine {
+fn executeLineProg(
+    header: *const LineProgHeader,
+    cu: *const Cu,
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    cursor: *Cursor,
+    dirs: []const LineProgPath,
+    files: []const LineProgPath,
+) ![]LineProgLine {
     var lines: std.ArrayList(LineProgLine) = .empty;
     defer lines.deinit(gpa);
     var regs: LineProgRegs = .initial(header);
     const addr_size = header.addr_size orelse cu.header.addr_size;
+
     while (cursor.offset != header.program_end) {
         const opcode = cursor.readByte();
-        if (opcode == @intFromEnum(LNS.extended_op)) {
+
+        if (opcode == @backingInt(LNS.extended_op)) {
             const len = cursor.readUleb128();
             const sub_opcode = cursor.readByte();
-            const typed_sub_op: LNE = @enumFromInt(sub_opcode);
+
+            const typed_sub_op: LNE = @fromBackingInt(@intCast(sub_opcode));
             switch (typed_sub_op) {
                 .end_sequence => {
                     regs.end_sequence = true;
@@ -925,7 +947,7 @@ fn executeLineProg(header: *const LineProgHeader, cu: *const Cu, gpa: std.mem.Al
                 else => cursor.skip(len - 1),
             }
         } else if (opcode < header.opcode_base) {
-            const typed_op: LNS = @enumFromInt(opcode);
+            const typed_op: LNS = @fromBackingInt(@intCast(opcode));
             switch (typed_op) {
                 .copy => {
                     try lines.append(gpa, try regs.emitLine(arena, dirs, files));
@@ -949,6 +971,7 @@ fn executeLineProg(header: *const LineProgHeader, cu: *const Cu, gpa: std.mem.Al
             const addr_adv = (opcode_rel / header.line_range) * header.min_instruction_length;
             const line_adv = header.line_base + @as(i8, @intCast(opcode_rel % header.line_range));
             regs.address += addr_adv;
+            // std.debug.print("line:{d}\nadv:{d}\n", .{ regs.line, line_adv });
             regs.line = @intCast(@as(i64, @intCast(regs.line)) + line_adv);
             try lines.append(gpa, try regs.emitLine(arena, dirs, files));
             regs.resetPostEmit();
@@ -959,18 +982,18 @@ fn executeLineProg(header: *const LineProgHeader, cu: *const Cu, gpa: std.mem.Al
 }
 
 pub fn getCuLineRanges(self: *DwarfInfo, allocator: std.mem.Allocator, cu: *Cu) ![]model.Line {
-    const section = self.elf.dwarf.?.sections[@intFromEnum(SectionId.debug_line)].?.data;
+    const section = self.elf.dwarf.?.sections.get(.debug_line).slice orelse return DwarfError.MissingDebugInfo;
     var arena_allocator: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
     defer arena_allocator.deinit();
     const arena = arena_allocator.allocator();
     var cursor: Cursor = .{ .data = section, .offset = @intCast(cu.attrs.stmt_list.?) };
-
     const header = try readLineProgHeader(arena, cu, &cursor);
     var dirs: []LineProgPath = undefined;
     var files: []LineProgPath = undefined;
     switch (header.version) {
         0...4 => {
-            dirs = try readLineProgDirsOld(&header, arena, &cursor);
+            std.debug.assert(cu.attrs.comp_dir != null);
+            dirs = try readLineProgDirsOld(&header, arena, &cursor, cu.attrs.comp_dir.?);
             files = try readLineProgFilesOld(&header, arena, &cursor);
         },
         5...6 => {
