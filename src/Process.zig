@@ -15,7 +15,7 @@ breakpoints: []const Breakpoint,
 
 bp_to_restore: ?Breakpoint = null,
 
-const Breakpoint = struct {
+pub const Breakpoint = struct {
     addr: u64,
     original_byte: u8,
 };
@@ -121,18 +121,19 @@ const WaitError = error{
 pub fn waitForStop(self: *const Process) !StopReason {
     switch (builtin.os.tag) {
         .linux => {
-            var status: u32 = undefined;
+            var status: i32 = undefined;
             const rc = linux.waitpid(self.pid, &status, 0);
             return switch (std.posix.errno(rc)) {
                 .SUCCESS => blk: {
+                    const s: u32 = @bitCast(status);
                     const W = linux.W;
-                    if (W.IFSTOPPED(status)) {
+                    if (W.IFSTOPPED(s)) {
                         break :blk StopReason.stopped;
-                    } else if (W.IFEXITED(status)) {
+                    } else if (W.IFEXITED(s)) {
                         break :blk StopReason.exited;
-                    } else if (W.IFSIGNALED(status)) {
+                    } else if (W.IFSIGNALED(s)) {
                         break :blk StopReason.terminated;
-                        // } else if (W.IFCONTINUED(status)) {
+                        // } else if (W.IFCONTINUED(s)) {
                         //     break :blk StopReason.continued;
                     } else {
                         unreachable;
@@ -315,9 +316,10 @@ pub fn getBreakpoint(self: *const Process, addr: u64) ?Breakpoint {
 }
 
 pub fn setBreakpointAddr(self: *const Process, addr: u64) !Breakpoint {
-    var orig: [1]u8 = undefined;
-    try self.readMem(addr, &orig);
-    try self.writeMem(addr, .{0xcc});
+    var original_byte: [1]u8 = undefined;
+    try self.readMem(addr, &original_byte);
+    try self.writeMem(addr, &.{0xcc});
+    return .{ .addr = addr, .original_byte = original_byte[0] };
 }
 
 pub fn hideBreakpointAndRewind(self: *const Process, breakpoint: Breakpoint) !void {

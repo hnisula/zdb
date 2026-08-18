@@ -10,7 +10,7 @@ arena: std.heap.ArenaAllocator,
 dwarf: *DwarfInfo,
 
 units: []model.Unit,
-lines: std.ArrayListUnmanaged(model.Line),
+lines: std.ArrayList(model.Line),
 sources: std.StringHashMapUnmanaged(model.Source),
 
 pub fn init(io: std.Io, gpa: std.mem.Allocator, exe_path: []const u8) !DebugInfo {
@@ -71,22 +71,28 @@ pub fn lineForAddr(self: *DebugInfo, addr: u64) !?model.Line {
     return if (index != self.lines.items.len) return self.lines.items[index - 1] else return null;
 }
 
-pub fn addrsForLine(self: *DebugInfo, gpa: std.mem.Allocator, line: model.SourceLoc) []u64 {
-    ensureLinesLoaded();
+pub fn addrsForLine(self: *DebugInfo, gpa: std.mem.Allocator, line: model.SourceLoc) ![]u64 {
+    try self.ensureLinesLoaded();
     // TODO: Map addr -> line instead of iterating all lines
     var addrs: std.ArrayList(u64) = .empty;
     for (self.lines.items) |l| {
-        if (l.file == line.filepath and l.line == line.line and l.is_stmt) {
-            addrs.append(gpa, l.addr);
+        if (std.mem.eql(u8, l.file, line.filepath) and l.line == line.line and l.is_stmt) {
+            try addrs.append(gpa, l.addr);
         }
     }
-    return addrs;
+    return addrs.toOwnedSlice(gpa);
 }
 
 pub fn ensureLinesLoaded(self: *DebugInfo) !void {
-    const new_lines = try self.dwarf.allNonLoadedLines();
+    const new_lines = try self.dwarf.allNonLoadedLines(self.arena.allocator());
     try self.lines.appendSlice(self.arena.allocator(), new_lines);
     std.sort.block(model.Line, self.lines.items, {}, compareLineLessThan);
+
+    // TEST
+    std.log.debug("Loaded lines:", .{});
+    for (self.lines.items) |line| {
+        std.log.debug("{s}", .{line.file});
+    }
 }
 
 pub fn lineText(self: *DebugInfo, line: *const model.Line) ![]const u8 {

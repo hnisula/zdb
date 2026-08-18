@@ -14,7 +14,6 @@ pub fn main(init: std.process.Init) !u8 {
     return 0;
 }
 
-// TEST?
 fn readStdin(io: std.Io) !void {
     const buffer_size = 4096;
     var read_buffer: [buffer_size]u8 = undefined;
