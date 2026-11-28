@@ -22,6 +22,12 @@ const InitError = error{
 };
 
 const Form = enum(u64) {
+    addr = FORM.addr,
+    addrx = FORM.addrx,
+    addrx1 = FORM.addrx1,
+    addrx2 = FORM.addrx2,
+    addrx3 = FORM.addrx3,
+    addrx4 = FORM.addrx4,
     data1 = FORM.data1,
     data2 = FORM.data2,
     data4 = FORM.data4,
@@ -29,20 +35,35 @@ const Form = enum(u64) {
     data16 = FORM.data16,
     sdata = FORM.sdata,
     udata = FORM.udata,
+    implicit_const = FORM.implicit_const,
     flag = FORM.flag,
     flag_present = FORM.flag_present,
+    string = FORM.string,
     strp = FORM.strp,
     line_strp = FORM.line_strp,
-    addr = FORM.addr,
-    ref_addr = FORM.ref_addr,
-    rnglistx = FORM.rnglistx,
+    strx = FORM.strx,
+    strx1 = FORM.strx1,
+    strx2 = FORM.strx2,
+    strx3 = FORM.strx3,
+    strx4 = FORM.strx4,
+    block = FORM.block,
     block1 = FORM.block1,
     block2 = FORM.block2,
     block4 = FORM.block4,
-    block = FORM.block,
-    implicit_const = FORM.implicit_const,
-    sec_offset = FORM.sec_offset,
     exprloc = FORM.exprloc,
+    ref1 = FORM.ref1,
+    ref2 = FORM.ref2,
+    ref4 = FORM.ref4,
+    ref8 = FORM.ref8,
+    ref_udata = FORM.ref_udata,
+    ref_addr = FORM.ref_addr,
+    ref_sig8 = FORM.ref_sig8,
+    ref_sup4 = FORM.ref_sup4,
+    ref_sup8 = FORM.ref_sup8,
+    sec_offset = FORM.sec_offset,
+    loclistx = FORM.loclistx,
+    rnglistx = FORM.rnglistx,
+    strp_sup = FORM.strp_sup,
     _,
 };
 
@@ -125,6 +146,7 @@ const Cursor = struct {
     data: []const u8,
     offset: usize,
 
+    // TODO: Rewrite with lazy evaluation of form values here
     fn peekByte(self: Cursor) u8 {
         return self.data[self.offset];
     }
@@ -175,9 +197,13 @@ const Cursor = struct {
         }
     }
 
-    fn readStrp(self: *Cursor, str_section: []const u8) []const u8 {
-        const str_offset = self.readUBytes(4);
-        return std.mem.sliceTo(str_section[str_offset..], 0);
+    fn readStr(self: *Cursor, section: SectionId, offset: u64) []const u8 {
+        return std.mem.sliceTo(self.dwarf.sections(section).slice[offset..], 0);
+    }
+
+    fn readStrx(self: *Cursor, index: u64) []const u8 {
+        const offset = self.cu.attrs.debug_str_offset + index * self.cu.offset_size;
+        return self.readStr(offset);
     }
 
     fn readBlock(self: *Cursor, size: u64) []const u8 {
@@ -215,7 +241,7 @@ const Abbrev = struct {
 
 const CuHeader = struct {
     offset: u64,
-    dwarf_format_byte_count: u8, // Dwarf format (32 or 64 bit) in bytes (4 or 8) - Bad name for what it's used for (byte count)
+    offset_size: u8, // Dwarf format (32 or 64 bit) in bytes (4 or 8) - Bad name for what it's used for (byte count)
     len: u64,
     unit_len: u64, // NOTE: Including length values themselves (4 or 12 bytes)
     version: u16,
@@ -314,7 +340,7 @@ fn readCuHeader(cursor: *Cursor) CuHeader {
     }
     return .{
         .offset = header_start,
-        .dwarf_format_byte_count = format,
+        .offset_size = format,
         .len = header_len,
         .unit_len = unit_len + len_size,
         .version = version,
@@ -334,14 +360,40 @@ const ParseContext = struct {
     die_scratch: std.ArrayList(Die),
     attr_scratch: std.ArrayList(Attribute),
     cu_header: *const CuHeader,
+    cu_attrs: *const CuAttrs,
+};
+
+const FormValueRaw = union(enum) {
+    addr: u64, // addr_size
+    addrx: u64, // uleb index into .debug_addr (at addr_base + addrx * addr_size)
+    data16: u128,
+    sdata: i64, // sleb
+    udata: u64, // uleb
+    implicit_const: i64,
+    flag: bool,
+    string: []const u8, // inline
+    strp: u64, // offset-sized offset into .debug_str
+    line_strp: u64, // offset-sized offset into .debug_line_str
+    strx: u64, // uleb index into .debug_str_offsets into .debug_str
+    block: []const u8, // uleb byte len -> inline block
+    exprloc: []const u8, // uleb byte len -> inline block
+    ref: u64, // offset from cu start
+    ref_addr: u64, // offset-sized offset into .debug_info
+    ref_sig8: u64, // type signature
+    ref_sup: u64, // offset into supplementary file
+    sec_offset: u64, // offset-sized offset into section based on the attribute
+    loclistx: u64, // uleb index into .debug_loclists (from loclists_base)
+    rnglistx: u64, // uleb index into .debug_rnglists (from rnglists_base)
+    strp_sup: u64, // offset-sized offset into supplementary .debug_str
 };
 
 const FormValue = union(enum) {
     uint: u64,
     int: i64,
     bool: bool,
-    ref_offset: u64,
-    index: u64,
+    addr: u64,
+    sec_offset: u64,
+    die_offset: u64,
     str: []const u8,
     block: []const u8,
 };
@@ -355,7 +407,7 @@ const Die = struct {
     offset: u64,
     abbrev_code: u64,
     tag: u64,
-    attrs: []const Attribute,
+    attrs: []Attribute,
     child_offset: u64,
     children: ?[]const Die,
 };
@@ -372,6 +424,7 @@ fn readDie(
     abbrevs: *const std.AutoHashMapUnmanaged(u64, Abbrev),
     cursor: *Cursor,
     parse_children: bool,
+    out_raw_form_values: *[]FormValueRaw,
 ) (DwarfError || std.mem.Allocator.Error)!?Die {
     const die_offset = cursor.offset;
     const abbrev_code = cursor.readUleb128();
@@ -379,15 +432,25 @@ fn readDie(
         return null;
     }
     const abbrev = abbrevs.get(abbrev_code) orelse return DwarfError.Unknown;
+    out_raw_form_values.* = try self.arena.allocator().alloc(FormValueRaw, abbrev.attributes.len);
 
     // attributes
-    for (abbrev.attributes) |abbrev_attr| {
-        const value = try readFormValue(cursor, abbrev_attr.form, &self.elf.dwarf.?, context.cu_header);
+    for (abbrev.attributes, 0..abbrev.attributes.len) |abbrev_attr, i| {
+        const value_raw = try readFormValueRaw(
+            cursor,
+            abbrev_attr.form,
+            context.cu_header.addr_size,
+            context.cu_header.offset_size,
+        );
+        out_raw_form_values.*[i] = value_raw;
         var attr = try context.attr_scratch.addOneBounded();
         attr.attr = abbrev_attr.attr;
-        attr.value = value;
+
+        if (abbrev_attr.form == .implicit_const) {
+            attr.value = .{ .int = abbrev_attr.implicit_const };
+        }
     }
-    var die_attrs: []const Attribute = &.{};
+    var die_attrs: []Attribute = &.{};
     if (context.attr_scratch.items.len > 0) {
         die_attrs = try self.arena.allocator().dupe(Attribute, context.attr_scratch.items);
     }
@@ -412,29 +475,120 @@ fn readDie(
     };
 }
 
-fn readFormValue(cursor: *Cursor, form: Form, dwarf: ?*std.debug.Dwarf, header: ?*const CuHeader) !FormValue {
-    const value: FormValue = switch (form) {
-        .data1 => .{ .uint = cursor.readUBytes(1) },
-        .data2 => .{ .uint = cursor.readUBytes(2) },
-        .data4 => .{ .uint = cursor.readUBytes(4) },
-        .data8 => .{ .uint = cursor.readUBytes(8) },
-        .data16 => .{ .uint = cursor.readUBytes(16) },
-        .sdata => .{ .int = cursor.readSleb128() },
-        .udata => .{ .uint = cursor.readUleb128() },
-        .flag => .{ .bool = cursor.readByte() != 0 },
-        .flag_present => .{ .bool = true },
-        .addr => .{ .ref_offset = cursor.readUBytes(header.?.addr_size) },
-        .strp => .{ .str = cursor.readStrp(getSection(dwarf.?, SectionId.debug_line).?) },
-        .line_strp => .{ .str = cursor.readStrp(getSection(dwarf.?, SectionId.debug_line_str).?) },
-        .ref_addr, .sec_offset => .{ .ref_offset = @intCast(cursor.readUBytes(header.?.dwarf_format_byte_count)) },
-        .rnglistx => .{ .index = cursor.readUleb128() },
-        .block1 => .{ .block = cursor.readBlock(1) },
-        .block2 => .{ .block = cursor.readBlock(2) },
-        .block4 => .{ .block = cursor.readBlock(4) },
-        .block, .exprloc => .{ .block = cursor.readBlock(cursor.readUleb128()) },
-        else => return DwarfError.Unsupported,
+fn readFormValueRaw(cursor: *Cursor, form: Form, addr_size: u8, offset_size: u8) !FormValueRaw {
+    return switch (form) {
+        .addr => .{ .addr = cursor.readUBytes(addr_size) },
+        .addrx => .{ .addrx = cursor.readUleb128() },
+        .addrx1 => .{ .addrx = cursor.readUBytes(1) },
+        .addrx2 => .{ .addrx = cursor.readUBytes(2) },
+        .addrx3 => .{ .addrx = cursor.readUBytes(3) },
+        .addrx4 => .{ .addrx = cursor.readUBytes(4) },
+        .udata => .{ .udata = cursor.readUleb128() },
+        .data1 => .{ .udata = cursor.readUBytes(1) },
+        .data2 => .{ .udata = cursor.readUBytes(2) },
+        .data4 => .{ .udata = cursor.readUBytes(4) },
+        .data8 => .{ .udata = cursor.readUBytes(8) },
+        .data16 => .{ .data16 = cursor.readUBytes(16) },
+        .sdata => .{ .sdata = cursor.readSleb128() },
+        .implicit_const => .{ .implicit_const = 0 }, // must be set outside
+        .flag => .{ .flag = cursor.readByte() != 0 },
+        .flag_present => .{ .flag = true },
+        .string => .{ .string = cursor.sliceTo(0) },
+        .strp => .{ .strp = cursor.readUBytes(offset_size) },
+        .line_strp => .{ .line_strp = cursor.readUBytes(offset_size) },
+        .strx => .{ .strx = cursor.readUleb128() },
+        .strx1 => .{ .strx = cursor.readUBytes(1) },
+        .strx2 => .{ .strx = cursor.readUBytes(2) },
+        .strx3 => .{ .strx = cursor.readUBytes(3) },
+        .strx4 => .{ .strx = cursor.readUBytes(4) },
+        .block => .{ .block = cursor.readBlock(cursor.readUleb128()) },
+        .block1 => .{ .block = cursor.readBlock(cursor.readUBytes(1)) },
+        .block2 => .{ .block = cursor.readBlock(cursor.readUBytes(2)) },
+        .block4 => .{ .block = cursor.readBlock(cursor.readUBytes(4)) },
+        .exprloc => .{ .exprloc = cursor.readBlock(cursor.readUleb128()) },
+        .ref1 => .{ .ref = cursor.readUBytes(1) },
+        .ref2 => .{ .ref = cursor.readUBytes(2) },
+        .ref4 => .{ .ref = cursor.readUBytes(4) },
+        .ref8 => .{ .ref = cursor.readUBytes(8) },
+        .ref_udata => .{ .ref = cursor.readUleb128() },
+        .ref_addr => .{ .ref_addr = cursor.readUBytes(offset_size) },
+        .ref_sig8 => .{ .ref_sig8 = cursor.readUBytes(8) },
+        .ref_sup4 => .{ .ref_sup = cursor.readUBytes(4) },
+        .ref_sup8 => .{ .ref_sup = cursor.readUBytes(8) },
+        .sec_offset => .{ .sec_offset = cursor.readUBytes(offset_size) },
+        .loclistx => .{ .loclistx = cursor.readUleb128() },
+        .rnglistx => .{ .rnglistx = cursor.readUleb128() },
+        .strp_sup => .{ .strp_sup = cursor.readUBytes(offset_size) },
+        else => {
+            log.err("Unhandled form {s}", .{@tagName(form)});
+            return DwarfError.Unsupported;
+        },
     };
-    return value;
+}
+
+fn resolveFormValue(raw_value: FormValueRaw, dwarf: *const std.debug.Dwarf, attrs: *const CuAttrs, header: *const CuHeader) !FormValue {
+    return sw: switch (raw_value) {
+        .addr => |value| .{ .addr = value },
+        .addrx => |value| {
+            const addr_base = attrs.addr_base orelse return DwarfError.Unsupported;
+            const offset = addr_base + value * header.addr_size;
+            return .{ .addr = std.mem.readVarInt(
+                u64,
+                dwarf.sections.get(SectionId.debug_addr).slice.?[offset..][0..header.addr_size],
+                builtin.cpu.arch.endian(),
+            ) };
+        },
+        // .data16 => |value| .{ .block = &.{} },
+        .sdata => |value| .{ .int = value },
+        .udata => |value| .{ .uint = value },
+        .flag => |value| .{ .bool = value },
+        .string => |value| .{ .str = value },
+        .strp => |value| .{ .str = std.mem.sliceTo(dwarf.sections.get(SectionId.debug_str).slice.?[value..], 0) },
+        .line_strp => |value| .{ .str = std.mem.sliceTo(dwarf.sections.get(SectionId.debug_line_str).slice.?[value..], 0) },
+        .strx => |value| {
+            const str_offsets_base = attrs.str_offsets_base orelse return DwarfError.Unsupported;
+            const index_offset: u64 = str_offsets_base + value * header.offset_size;
+            const offset = std.mem.readVarInt(
+                u64,
+                dwarf.sections.get(SectionId.debug_str_offsets).slice.?[index_offset..][0..header.offset_size],
+                builtin.cpu.arch.endian(),
+            );
+            continue :sw .{ .strp = offset };
+        },
+        .block, .exprloc => |value| .{ .block = value },
+        .ref => |value| .{ .die_offset = header.offset + value },
+        .ref_addr => |value| {
+            const offset = std.mem.readVarInt(
+                u64,
+                dwarf.sections.get(SectionId.debug_info).slice.?[value..][0..header.offset_size],
+                builtin.cpu.arch.endian(),
+            );
+            return .{ .die_offset = offset };
+        },
+        .sec_offset => |value| .{ .sec_offset = value },
+        .loclistx => |value| {
+            const loclists_base = attrs.loclists_base orelse return DwarfError.Unsupported;
+            const offset = loclists_base + value * header.offset_size;
+            return .{ .sec_offset = std.mem.readVarInt(
+                u64,
+                dwarf.sections.get(SectionId.debug_loclists).slice.?[offset..][0..header.offset_size],
+                builtin.cpu.arch.endian(),
+            ) };
+        },
+        .rnglistx => |value| {
+            const rnglists_base = attrs.rnglists_base orelse return DwarfError.Unsupported;
+            const offset = rnglists_base + value * header.offset_size;
+            return .{ .sec_offset = std.mem.readVarInt(
+                u64,
+                dwarf.sections.get(SectionId.debug_rnglists).slice.?[offset..][0..header.offset_size],
+                builtin.cpu.arch.endian(),
+            ) };
+        },
+        else => {
+            log.err("Unsupported form value type {s}", .{@tagName(raw_value)});
+            return DwarfError.Unsupported;
+        },
+    };
 }
 
 fn readDieChildren(
@@ -446,8 +600,13 @@ fn readDieChildren(
 ) ![]const Die {
     const child_mark = context.die_scratch.items.len;
     var cursor: Cursor = .{ .data = data, .offset = child_offset };
-    while (try self.readDie(context, abbrevs, &cursor, true)) |child| {
-        try context.die_scratch.append(self.gpa, child);
+    var raw_form_values: []FormValueRaw = undefined;
+    while (try self.readDie(context, abbrevs, &cursor, true, &raw_form_values)) |*child| {
+        try context.die_scratch.append(self.gpa, child.*);
+        for (0..raw_form_values.len) |i| {
+            child.*.attrs[i].value = try resolveFormValue(raw_form_values[i], &self.elf.dwarf.?, context.cu_attrs, context.cu_header);
+        }
+        self.arena.allocator().free(raw_form_values);
     }
     const child_count = context.die_scratch.items.len - child_mark;
     std.debug.assert(child_count > 0);
@@ -473,11 +632,20 @@ fn readCu(self: *DwarfInfo, cursor: *Cursor) !Cu {
         .attr_scratch = try .initCapacity(self.gpa, 64),
         .die_scratch = .empty,
         .cu_header = &header,
+        .cu_attrs = undefined,
     };
     defer context.attr_scratch.deinit(self.gpa);
     defer context.die_scratch.deinit(self.gpa);
-    const die = try self.readDie(&context, abbrevs, cursor, false) orelse return DwarfError.Unknown;
-    const cu_attrs = getCuBaseAttrs(&die);
+    var raw_form_values: []FormValueRaw = undefined;
+    const die = try self.readDie(&context, abbrevs, cursor, false, &raw_form_values) orelse return DwarfError.Unknown;
+    defer self.arena.allocator().free(raw_form_values);
+    const cu_attrs = try extractCuBaseAttrs(&die, raw_form_values, &self.elf.dwarf.?, &header);
+    context.cu_attrs = &cu_attrs;
+
+    // TODO: Evaluate all form values!
+    for (0..raw_form_values.len) |i| {
+        die.attrs[i].value = try resolveFormValue(raw_form_values[i], &self.elf.dwarf.?, &cu_attrs, &header);
+    }
 
     var cu: Cu = .{
         .header = header,
@@ -494,28 +662,29 @@ fn readCu(self: *DwarfInfo, cursor: *Cursor) !Cu {
 const CuAttrs = struct {
     types_base: ?u64 = null,
     rnglists_base: ?u64 = null,
+    loclists_base: ?u64 = null,
     addr_base: ?u64 = null,
     low_pc: ?u64 = null,
     stmt_list: ?u64 = null,
     comp_dir: ?[]const u8 = null,
+    str_offsets_base: ?u64 = null,
 };
 
-fn getCuBaseAttrs(die: *const Die) CuAttrs {
+fn extractCuBaseAttrs(die: *const Die, raw_form_values: []FormValueRaw, dwarf: *const std.debug.Dwarf, header: *const CuHeader) !CuAttrs {
     var cu_attrs: CuAttrs = .{};
 
-    for (die.attrs) |attr| {
-        if (attr.attr == AT.rnglists_base) {
-            cu_attrs.rnglists_base = attr.value.ref_offset;
-        } else if (attr.attr == AT.base_types) {
-            cu_attrs.types_base = attr.value.ref_offset;
-        } else if (attr.attr == AT.addr_base) {
-            cu_attrs.addr_base = attr.value.ref_offset;
-        } else if (attr.attr == AT.low_pc) {
-            cu_attrs.low_pc = attr.value.ref_offset;
-        } else if (attr.attr == AT.stmt_list) {
-            cu_attrs.stmt_list = attr.value.ref_offset;
-        } else if (attr.attr == AT.comp_dir) {
-            cu_attrs.comp_dir = attr.value.str;
+    for (die.attrs, 0..raw_form_values.len) |attr, i| {
+        const resolved = try resolveFormValue(raw_form_values[i], dwarf, &cu_attrs, header);
+        switch (attr.attr) {
+            AT.rnglists_base => cu_attrs.rnglists_base = resolved.sec_offset,
+            AT.loclists_base => cu_attrs.loclists_base = resolved.sec_offset,
+            AT.base_types => cu_attrs.types_base = resolved.die_offset,
+            AT.addr_base => cu_attrs.addr_base = resolved.sec_offset,
+            AT.low_pc => cu_attrs.low_pc = resolved.addr,
+            AT.stmt_list => cu_attrs.stmt_list = resolved.sec_offset,
+            AT.comp_dir => cu_attrs.comp_dir = resolved.str,
+            AT.str_offsets_base => cu_attrs.str_offsets_base = resolved.sec_offset,
+            else => {},
         }
     }
 
@@ -531,10 +700,10 @@ fn resolveRanges(self: *DwarfInfo, cu: *const Cu, attrs: []const Attribute) ![]c
 
     for (attrs) |attr| {
         switch (attr.attr) {
-            AT.low_pc => low_pc = attr.value.ref_offset,
+            AT.low_pc => low_pc = attr.value.addr,
             AT.high_pc => {
                 switch (attr.value) {
-                    .ref_offset => |offset| {
+                    .addr => |offset| {
                         high_pc = offset;
                         high_pc_is_addr = true;
                     },
@@ -543,40 +712,34 @@ fn resolveRanges(self: *DwarfInfo, cu: *const Cu, attrs: []const Attribute) ![]c
                 }
             },
             AT.ranges => {
-                switch (attr.value) {
-                    .index => |index| {
-                        // dwarf 5 -> debug_rnglists (with rnglists_base and index/offset size)
-                        std.debug.assert(cu.header.version >= 5);
-                        const section = getSection(&self.elf.dwarf.?, SectionId.debug_rnglists);
-                        const table_index: usize = cu.attrs.rnglists_base.? + index * cu.header.dwarf_format_byte_count;
-                        var table_cursor: Cursor = .{ .data = section.?, .offset = table_index };
-                        const list_offset = cu.attrs.rnglists_base.? + table_cursor.readUBytes(cu.header.dwarf_format_byte_count);
-                        var range_cursor: Cursor = .{ .data = section.?, .offset = list_offset };
-                        const attr_ranges = try self.readRangeListNew(cu, &range_cursor);
-                        try ranges.appendSlice(self.gpa, attr_ranges);
-                    },
-                    .ref_offset => |ref_offset| {
-                        // if dwarf 5 -> .debug_rnglists, else if dwarf <5 -> .debug_ranges
-                        const attr_ranges = if (cu.header.version == 5) blk: {
-                            var cursor: Cursor = .{ .data = getSection(&self.elf.dwarf.?, SectionId.debug_rnglists).?, .offset = ref_offset };
-                            break :blk try self.readRangeListNew(cu, &cursor);
-                        } else blk: {
-                            var cursor: Cursor = .{ .data = getSection(&self.elf.dwarf.?, SectionId.debug_ranges).?, .offset = ref_offset };
-                            break :blk try self.readRangeListOld(cu, &cursor);
+                switch (cu.header.version) {
+                    0...3 => {
+                        var cursor: Cursor = .{
+                            .data = getSection(&self.elf.dwarf.?, SectionId.debug_ranges).?,
+                            .offset = attr.value.uint,
                         };
-                        try ranges.appendSlice(self.gpa, attr_ranges);
-                    },
-                    .uint => |uint| {
-                        // dwarf 2/3 but same as previous prong's DWARF 4 version (direct offset)
-                        std.debug.assert(cu.header.version < 5);
-                        var cursor: Cursor = .{ .data = getSection(&self.elf.dwarf.?, SectionId.debug_ranges).?, .offset = uint };
                         const attr_ranges = try self.readRangeListOld(cu, &cursor);
                         try ranges.appendSlice(self.gpa, attr_ranges);
                     },
-                    else => return DwarfError.Unsupported,
+                    4 => {
+                        var cursor: Cursor = .{
+                            .data = getSection(&self.elf.dwarf.?, SectionId.debug_ranges).?,
+                            .offset = attr.value.sec_offset,
+                        };
+                        const attr_ranges = try self.readRangeListOld(cu, &cursor);
+                        try ranges.appendSlice(self.gpa, attr_ranges);
+                    },
+                    5 => {
+                        std.debug.assert(attr.value == .sec_offset);
+                        var cursor: Cursor = .{
+                            .data = getSection(&self.elf.dwarf.?, SectionId.debug_rnglists).?,
+                            .offset = attr.value.sec_offset,
+                        };
+                        const attr_ranges = try self.readRangeListNew(cu, &cursor);
+                        try ranges.appendSlice(self.gpa, attr_ranges);
+                    },
+                    else => unreachable,
                 }
-                // rngslists_base ONLY for rnglistx: rnglists_base + index (the attr value?) * offset_size
-                // sec_offset FORM is a direct offset into .debug_ranges or .debug_rnglists ???
             },
             else => {},
         }
@@ -795,7 +958,7 @@ const LineProgPathFormatEntry = struct {
     form: Form,
 };
 
-fn readLineProgPathsNew(arena: std.mem.Allocator, cursor: *Cursor, cu_header: *const CuHeader, dwarf: *std.debug.Dwarf) ![]LineProgPath {
+fn readLineProgPathsNew(arena: std.mem.Allocator, cursor: *Cursor, cu: *const Cu, dwarf: *std.debug.Dwarf) ![]LineProgPath {
     const format_entry_count = cursor.readBytes(1);
     const max_format_entry_count = 8;
     var format_entries: [max_format_entry_count]LineProgPathFormatEntry = undefined;
@@ -810,7 +973,8 @@ fn readLineProgPathsNew(arena: std.mem.Allocator, cursor: *Cursor, cu_header: *c
     const entries = try arena.alloc(LineProgPath, entry_count);
     for (0..entry_count) |i| {
         for (0..@intCast(format_entry_count)) |u| {
-            const value = try readFormValue(cursor, format_entries[u].form, dwarf, cu_header);
+            const raw_value = try readFormValueRaw(cursor, format_entries[u].form, cu.header.addr_size, cu.header.offset_size);
+            const value = try resolveFormValue(raw_value, dwarf, &cu.attrs, &cu.header);
             switch (format_entries[u].content_type) {
                 .path => entries[i].path = value.str,
                 .directory_index => entries[i].dir_idx = value.uint,
@@ -997,8 +1161,8 @@ pub fn getCuLineRanges(self: *DwarfInfo, allocator: std.mem.Allocator, cu: *Cu) 
             files = try readLineProgFilesOld(&header, arena, &cursor);
         },
         5...6 => {
-            dirs = try readLineProgPathsNew(arena, &cursor, &cu.header, &self.elf.dwarf.?);
-            files = try readLineProgPathsNew(arena, &cursor, &cu.header, &self.elf.dwarf.?);
+            dirs = try readLineProgPathsNew(arena, &cursor, cu, &self.elf.dwarf.?);
+            files = try readLineProgPathsNew(arena, &cursor, cu, &self.elf.dwarf.?);
         },
         else => return DwarfError.Unsupported,
     }

@@ -1,5 +1,17 @@
 const std = @import("std");
 
+pub const StopReason = union(enum) {
+    stopped,
+    exited: u8,
+    continued,
+    terminated, // By a signal
+};
+
+pub const WaitError = error{
+    InvalidChild,
+    Interrupted,
+};
+
 pub const AddrRange = struct {
     low: u64,
     high: u64,

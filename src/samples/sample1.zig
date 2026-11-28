@@ -1,15 +1,14 @@
-fn myadd(a: i32, b: i32) i32 {
-    var sum: i32 = a + b;
-    @breakpoint();
-    sum += 1;
-    @breakpoint();
-    return sum;
+pub fn main() u8 {
+    var i: u64 = 0;
+    var u: u64 = 0;
+    while (i < 4 and u < 5) {
+        u += 1;
+        i += 1;
+    }
+
+    if (i == 4) {
+        return 0;
+    }
+
+    return 1;
 }
-pub fn main() void {
-    const p = Point{ .x = 3, .y = 4 };
-    var i: i32 = 0;
-    @breakpoint();
-    while (i < p.x) : (i += 1) {}
-    _ = myadd(p.x, p.y);
-}
-const Point = struct { x: i32, y: i32 };

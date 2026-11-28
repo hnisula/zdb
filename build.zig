@@ -65,6 +65,22 @@ pub fn build(b: *std.Build) void {
     const breakpoint_tests_step = b.step("breakpoint-tests", "Run breakpoint tests");
     breakpoint_tests_step.dependOn(&b.addRunArtifact(breakpoint_tests).step);
 
+    // TEMP? breakpoint program (for testing with better output and errors)
+    const bp_module = b.createModule(.{
+        .root_source_file = b.path("src/tests/bp.zig"),
+        .target = t,
+        .optimize = oh
+        .imports = &.{.{ .name = "zdb", .module = core_module }},
+    });
+    const bp_exe = b.addExecutable(.{
+        .name = "bp",
+        .root_module = bp_module,
+    });
+    const bp_step = b.step("bp", "Run bp test program");
+    bp_step.dependOn(&b.addInstallArtifact(bp_exe, .{}).step);
+    bp_step.dependOn(&b.addRunArtifact(bp_exe).step);
+    bp_step.dependOn(&b.addInstallArtifact(sample1, .{}).step);
+
     // check (separate modules so they don't collide with the emitting compiles)
     const check_main = b.createModule(.{ .root_source_file = b.path("src/main.zig"), .target = t, .optimize = o });
     const check_sample1 = b.createModule(.{ .root_source_file = b.path("src/samples/sample1.zig"), .target = t, .optimize = o });

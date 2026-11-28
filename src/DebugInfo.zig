@@ -89,10 +89,10 @@ pub fn ensureLinesLoaded(self: *DebugInfo) !void {
     std.sort.block(model.Line, self.lines.items, {}, compareLineLessThan);
 
     // TEST
-    std.log.debug("Loaded lines:", .{});
-    for (self.lines.items) |line| {
-        std.log.debug("{s}", .{line.file});
-    }
+    // std.log.debug("Loaded lines:", .{});
+    // for (self.lines.items) |line| {
+    //     std.log.debug("{s}", .{line.file});
+    // }
 }
 
 pub fn lineText(self: *DebugInfo, line: *const model.Line) ![]const u8 {
