@@ -1,15 +1,23 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const DebugInfo = @import("DebugInfo.zig");
 const linux = std.os.linux;
+
+const DebugInfo = @import("DebugInfo.zig");
+const model = @import("model.zig");
+const StopReason = model.StopReason;
+const WaitError = model.WaitError;
 
 const Process = @This();
 
 const log = std.log.scoped(.process);
 
-pid: if (builtin.os.tag == .windows) u32 else std.posix.pid_t,
-handle: if (builtin.os.tag == .windows) std.os.windows.HANDLE else void,
-mem_fd: if (builtin.os.tag == .windows) void else std.posix.fd_t,
+const PidType = if (builtin.os.tag == .windows) u32 else std.posix.pid_t;
+const HandleType = if (builtin.os.tag == .windows) std.os.windows.HANDLE else void;
+const MemType = if (builtin.os.tag == .windows) void else std.posix.fd_t;
+
+pid: PidType,
+handle: HandleType,
+mem_fd: MemType,
 
 breakpoints: []const Breakpoint,
 
@@ -93,8 +101,9 @@ pub fn launch(exe_path: []const u8) !Process {
                 linux.exit(127);
             }
 
-            const process: Process = .{ .pid = pid, .handle = {}, .mem_fd = try openMem(pid), .breakpoints = &.{} };
-            const stop_reason = try waitForStop(&process);
+            const stop_reason = try waitPid(pid);
+            const mem_fd = try openMem(pid);
+            const process: Process = .{ .pid = pid, .handle = {}, .mem_fd = mem_fd, .breakpoints = &.{} };
             if (stop_reason != StopReason.stopped) { // TODO: Improve error handling to be clearer?
                 unreachable;
             }
@@ -106,35 +115,28 @@ pub fn launch(exe_path: []const u8) !Process {
     }
 }
 
-const StopReason = enum {
-    stopped,
-    exited,
-    continued,
-    terminated, // By a signal
-};
+pub fn waitForStop(self: *Process) !StopReason {
+    return try waitPid(self.pid);
+}
 
-const WaitError = error{
-    InvalidChild,
-    Interrupted,
-};
-
-pub fn waitForStop(self: *const Process) !StopReason {
+fn waitPid(pid: PidType) !StopReason {
     switch (builtin.os.tag) {
         .linux => {
             var status: i32 = undefined;
-            const rc = linux.waitpid(self.pid, &status, 0);
+            const rc = linux.waitpid(pid, &status, 0);
             return switch (std.posix.errno(rc)) {
                 .SUCCESS => blk: {
                     const s: u32 = @bitCast(status);
                     const W = linux.W;
                     if (W.IFSTOPPED(s)) {
-                        break :blk StopReason.stopped;
+                        break :blk .stopped;
                     } else if (W.IFEXITED(s)) {
-                        break :blk StopReason.exited;
+                        const exit_value = std.posix.W.EXITSTATUS(s);
+                        break :blk .{ .exited = exit_value };
                     } else if (W.IFSIGNALED(s)) {
-                        break :blk StopReason.terminated;
+                        break :blk .terminated;
                         // } else if (W.IFCONTINUED(s)) {
-                        //     break :blk StopReason.continued;
+                        //     break :blk .continued;
                     } else {
                         unreachable;
                     }
@@ -158,12 +160,13 @@ pub fn cont(self: *Process) !void {
 }
 
 const RegsError = error{
+    Unknown,
     Fault,
     Io,
     Unaccessible,
     InvalidArgs,
     NoStoppedProcess,
-    Unknown,
+    MemoryReadFail,
 };
 
 const StopSignal = enum {
@@ -283,6 +286,14 @@ pub fn readMem(self: *const Process, addr: u64, out_buffer: []u8) !void {
         .SUCCESS => {},
         else => |e| return std.posix.unexpectedErrno(e),
     }
+
+    if (rc == 0) {
+        log.err("Process memory read read 0 bytes", .{});
+        return RegsError.MemoryReadFail;
+    } else if (rc != out_buffer.len) {
+        log.err("Process memory read didn't read the expected {d} bytes (read byte len: {d})", .{ out_buffer.len, rc });
+        return RegsError.MemoryReadFail;
+    }
 }
 
 pub fn writeMem(self: *const Process, addr: u64, bytes: []const u8) !void {
@@ -319,6 +330,7 @@ pub fn setBreakpointAddr(self: *const Process, addr: u64) !Breakpoint {
     var original_byte: [1]u8 = undefined;
     try self.readMem(addr, &original_byte);
     try self.writeMem(addr, &.{0xcc});
+    log.debug("Set breakpoint on addr 0x{x} (original byte: 0x{x})", .{ addr, original_byte });
     return .{ .addr = addr, .original_byte = original_byte[0] };
 }
 
@@ -326,8 +338,10 @@ pub fn hideBreakpointAndRewind(self: *const Process, breakpoint: Breakpoint) !vo
     const bytes: [1]u8 = .{breakpoint.original_byte};
     try self.writeMem(breakpoint.addr, &bytes);
     try self.writePc(breakpoint.addr - 1);
+    log.info("Swapped out breakpoint on addr 0x{x} to 0x{x} and rewound", .{ breakpoint.addr, breakpoint.original_byte });
 }
 
 pub fn resetBreakpoint(self: *const Process, breakpoint: Breakpoint) !void {
     try self.writeMem(breakpoint.addr, &.{0xcc});
+    log.info("Reset breakpoint on addr 0x{x}", .{breakpoint.addr});
 }
