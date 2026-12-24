@@ -69,7 +69,7 @@ pub fn build(b: *std.Build) void {
     const bp_module = b.createModule(.{
         .root_source_file = b.path("src/tests/bp.zig"),
         .target = t,
-        .optimize = oh
+        .optimize = o,
         .imports = &.{.{ .name = "zdb", .module = core_module }},
     });
     const bp_exe = b.addExecutable(.{

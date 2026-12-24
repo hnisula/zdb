@@ -29,13 +29,5 @@ pub fn main(init: std.process.Init) !void {
         try session.cont();
     }
 
-    var stop_info = try session.waitForStop();
-    while (stop_info.reason != .exited) {
-        log.err("Didn't finish omg (real reason: {s})", .{@tagName(stop_info.reason)});
-        const line = try session.lineForAddr(stop_info.addr);
-        log.info("Stopped at: {s}:{d} (reason: {s})", .{ line.?.file, line.?.line, @tagName(stop_info.reason) });
-        try session.cont();
-        stop_info = try session.waitForStop();
-    }
     log.info("Exited", .{});
 }
