@@ -334,6 +334,11 @@ pub fn setBreakpointAddr(self: *const Process, addr: u64) !Breakpoint {
     return .{ .addr = addr, .original_byte = original_byte[0] };
 }
 
+pub fn removeBreakpointAddr(self: *const Process, bp: Breakpoint) !void {
+    try self.writeMem(bp.addr, &.{bp.original_byte});
+    log.debug("Remove breakpoint from addr 0x{x} (original byte: 0x{x})", .{bp.addr, bp.original_byte});
+}
+
 pub fn hideBreakpointAndRewind(self: *const Process, breakpoint: Breakpoint) !void {
     const bytes: [1]u8 = .{breakpoint.original_byte};
     try self.writeMem(breakpoint.addr, &bytes);
