@@ -136,3 +136,7 @@ fn selectBreakpointAddrs(addrs: []const u64) []const u64 {
 pub fn lineForAddr(self: *Session, addr: u64) !?model.Line {
     return try self.debug_info.lineForAddr(addr);
 }
+
+pub fn allVars(self: *Session, allocator: std.mem.Allocator, addr: u64) ![]model.Var {
+    return try self.debug_info.allVars(allocator, addr);
+}

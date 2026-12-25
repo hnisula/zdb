@@ -409,13 +409,15 @@ const Die = struct {
     tag: u64,
     attrs: []Attribute,
     child_offset: u64,
-    children: ?[]const Die,
+    children: ?[]Die,
 };
 
 const DwarfError = error{
     Unknown,
     Unsupported,
     MissingDebugInfo,
+    CuNotFound,
+    AttributeNotFound,
 };
 
 fn readDie(
@@ -457,12 +459,11 @@ fn readDie(
     context.attr_scratch.clearRetainingCapacity();
 
     // children
-    const child_offset = cursor.offset;
-    var children: ?[]const Die = null;
+    var children: ?[]Die = null;
     if (!abbrev.has_children) {
         children = &.{};
     } else if (parse_children and abbrev.has_children) {
-        children = try self.readDieChildren(context, abbrevs, cursor.data, child_offset);
+        children = try self.readDieChildren(context, abbrevs, cursor);
     }
 
     return .{
@@ -470,7 +471,7 @@ fn readDie(
         .abbrev_code = abbrev_code,
         .tag = abbrev.tag,
         .attrs = die_attrs,
-        .child_offset = child_offset,
+        .child_offset = cursor.offset,
         .children = children,
     };
 }
@@ -569,7 +570,7 @@ fn resolveFormValue(raw_value: FormValueRaw, dwarf: *const std.debug.Dwarf, attr
         .loclistx => |value| {
             const loclists_base = attrs.loclists_base orelse return DwarfError.Unsupported;
             const offset = loclists_base + value * header.offset_size;
-            return .{ .sec_offset = std.mem.readVarInt(
+            return .{ .sec_offset = loclists_base + std.mem.readVarInt(
                 u64,
                 dwarf.sections.get(SectionId.debug_loclists).slice.?[offset..][0..header.offset_size],
                 builtin.cpu.arch.endian(),
@@ -578,7 +579,7 @@ fn resolveFormValue(raw_value: FormValueRaw, dwarf: *const std.debug.Dwarf, attr
         .rnglistx => |value| {
             const rnglists_base = attrs.rnglists_base orelse return DwarfError.Unsupported;
             const offset = rnglists_base + value * header.offset_size;
-            return .{ .sec_offset = std.mem.readVarInt(
+            return .{ .sec_offset = rnglists_base + std.mem.readVarInt(
                 u64,
                 dwarf.sections.get(SectionId.debug_rnglists).slice.?[offset..][0..header.offset_size],
                 builtin.cpu.arch.endian(),
@@ -595,13 +596,11 @@ fn readDieChildren(
     self: *DwarfInfo,
     context: *ParseContext,
     abbrevs: *const std.AutoHashMapUnmanaged(u64, Abbrev),
-    data: []const u8,
-    child_offset: u64,
-) ![]const Die {
+    cursor: *Cursor,
+) ![]Die {
     const child_mark = context.die_scratch.items.len;
-    var cursor: Cursor = .{ .data = data, .offset = child_offset };
     var raw_form_values: []FormValueRaw = undefined;
-    while (try self.readDie(context, abbrevs, &cursor, true, &raw_form_values)) |*child| {
+    while (try self.readDie(context, abbrevs, cursor, true, &raw_form_values)) |*child| {
         try context.die_scratch.append(self.gpa, child.*);
         for (0..raw_form_values.len) |i| {
             child.*.attrs[i].value = try resolveFormValue(raw_form_values[i], &self.elf.dwarf.?, context.cu_attrs, context.cu_header);
@@ -610,7 +609,8 @@ fn readDieChildren(
     }
     const child_count = context.die_scratch.items.len - child_mark;
     std.debug.assert(child_count > 0);
-    const children = try self.arena.allocator().alloc(Die, child_count);
+    var children: []Die = &.{};
+    children = try self.arena.allocator().dupe(Die, context.die_scratch.items[child_mark..]);
     context.die_scratch.shrinkRetainingCapacity(child_mark);
 
     return children;
@@ -628,12 +628,7 @@ fn readCu(self: *DwarfInfo, cursor: *Cursor) !Cu {
     const header = readCuHeader(cursor);
     const abbrevs = try self.getOrParseAbbrevs(header.debug_abbrev_offset);
 
-    var context: ParseContext = .{
-        .attr_scratch = try .initCapacity(self.gpa, 64),
-        .die_scratch = .empty,
-        .cu_header = &header,
-        .cu_attrs = undefined,
-    };
+    var context = try self.createParseContext(&header, undefined);
     defer context.attr_scratch.deinit(self.gpa);
     defer context.die_scratch.deinit(self.gpa);
     var raw_form_values: []FormValueRaw = undefined;
@@ -642,7 +637,6 @@ fn readCu(self: *DwarfInfo, cursor: *Cursor) !Cu {
     const cu_attrs = try extractCuBaseAttrs(&die, raw_form_values, &self.elf.dwarf.?, &header);
     context.cu_attrs = &cu_attrs;
 
-    // TODO: Evaluate all form values!
     for (0..raw_form_values.len) |i| {
         die.attrs[i].value = try resolveFormValue(raw_form_values[i], &self.elf.dwarf.?, &cu_attrs, &header);
     }
@@ -743,6 +737,12 @@ fn resolveRanges(self: *DwarfInfo, cu: *const Cu, attrs: []const Attribute) ![]c
             },
             else => {},
         }
+    }
+
+    if (high_pc != null and low_pc != null) {
+        const high_pc_addr = if (high_pc_is_addr) high_pc.? else low_pc.? + high_pc.?;
+        try ranges.append(self.gpa, .{ .low = low_pc.?, .high = high_pc_addr });
+        std.debug.assert(low_pc.? <= high_pc_addr);
     }
 
     return try self.arena.allocator().dupe(model.AddrRange, ranges.items);
@@ -1217,4 +1217,117 @@ pub fn allNonLoadedLines(self: *DwarfInfo, allocator: std.mem.Allocator) ![]mode
     }
 
     return lines.toOwnedSlice(allocator);
+}
+
+// NOTE: Caller owns the returned slice and must free it
+pub fn allVars(self: *DwarfInfo, allocator: std.mem.Allocator, addr: u64) ![]model.Var {
+    const cu = self.getCu(addr);
+
+    if (cu == null) {
+        return DwarfError.CuNotFound;
+    }
+
+    var context: ParseContext = try self.createParseContext(&cu.?.header, &cu.?.attrs);
+    defer context.attr_scratch.deinit(self.gpa);
+    defer context.die_scratch.deinit(self.gpa);
+
+    var vars: std.ArrayList(model.Var) = .empty;
+    defer vars.deinit(allocator);
+    try self.walkDiesForVars(&context, allocator, cu.?, addr, &cu.?.die, &vars, 0);
+    var selected_vars = try allocator.alloc(model.Var, vars.items.len);
+    defer allocator.free(selected_vars);
+    var selected_len: u32 = 0;
+
+    outer: for (vars.items) |v| {
+        for (selected_vars[0..selected_len]) |existing| {
+            if (std.mem.eql(u8, v.name, existing.name) and v.level < existing.level) {
+                continue :outer;
+            }
+        }
+
+        selected_vars[selected_len] = v;
+        selected_len += 1;
+    }
+
+    return try allocator.dupe(model.Var, selected_vars[0..selected_len]);
+}
+
+fn walkDiesForVars(
+    self: *DwarfInfo,
+    context: *ParseContext,
+    allocator: std.mem.Allocator,
+    cu: *Cu,
+    addr: u64,
+    die: *Die,
+    vars: *std.ArrayList(model.Var),
+    level: u32,
+) !void {
+    if (die.children == null) {
+        log.debug("Loading die's children (die offset: 0x{x})", .{die.offset});
+        var cursor: Cursor = .{ .data = self.elf.dwarf.?.sections.get(SectionId.debug_info).slice.?, .offset = die.child_offset };
+        const abbrevs = self.abbrevs.get(context.cu_header.debug_abbrev_offset);
+        const children = try self.readDieChildren(
+            context,
+            &abbrevs.?,
+            &cursor,
+        );
+        die.children = children;
+    }
+
+    switch (die.tag) {
+        TAG.compile_unit, // These should keep going deeper
+        TAG.module,
+        TAG.subprogram,
+        TAG.lexical_block,
+        TAG.inlined_subroutine,
+        => {
+            const die_ranges = try self.resolveRanges(cu, die.attrs);
+            var is_in_range: bool = false;
+
+            for (die_ranges) |range| {
+                if (range.low <= addr and addr <= range.high) {
+                    is_in_range = true;
+                }
+            }
+
+            if (is_in_range) {
+                if (findAttr(die.attrs, AT.name)) |thing_name| {
+                    log.debug("[{d}] In block (0x{x}): {s}", .{ level, die.tag, thing_name.str });
+                }
+
+                for (die.children.?) |*child| {
+                    try self.walkDiesForVars(context, allocator, cu, addr, child, vars, level + 1);
+                }
+            }
+        },
+        TAG.formal_parameter => {
+            const name = findAttr(die.attrs, AT.name) orelse return DwarfError.AttributeNotFound;
+            log.debug("[{d}] Param (0x{x}) found: {s}", .{ level, TAG.formal_parameter, name.str });
+            try vars.append(allocator, .{ .name = name.str, .kind = .arg, .level = level, .type_ref = 0 });
+        },
+        TAG.variable => {
+            const name = findAttr(die.attrs, AT.name) orelse return DwarfError.AttributeNotFound;
+            log.debug("[{d}] Variable (0x{x}) found: {s}", .{ level, TAG.variable, name.str });
+            try vars.append(allocator, .{ .name = name.str, .kind = .local, .level = level, .type_ref = 0 });
+        },
+        else => {},
+    }
+}
+
+fn createParseContext(self: *DwarfInfo, header: *const CuHeader, attrs: *CuAttrs) !ParseContext {
+    return .{
+        .attr_scratch = try .initCapacity(self.gpa, 64),
+        .die_scratch = .empty,
+        .cu_header = header,
+        .cu_attrs = attrs,
+    };
+}
+
+fn findAttr(attrs: []Attribute, tag: u64) ?FormValue {
+    for (attrs) |attr| {
+        if (attr.attr == tag) {
+            return attr.value;
+        }
+    }
+    return null;
 }

@@ -4,6 +4,8 @@ const DwarfInfo = @import("DwarfInfo.zig");
 
 const DebugInfo = @This();
 
+const log = std.log.scoped(.debug_info);
+
 io: std.Io,
 gpa: std.mem.Allocator,
 arena: std.heap.ArenaAllocator,
@@ -67,7 +69,10 @@ pub fn lineForAddr(self: *DebugInfo, addr: u64) !?model.Line {
         std.sort.block(model.Line, self.lines.items, {}, compareLineLessThan);
         index = std.sort.upperBound(model.Line, self.lines.items, addr, compareLineAddr);
     }
-    std.debug.assert(index > 0);
+    if (index == 0) {
+        log.warn("Line not found for addr 0x{x}", .{addr});
+        return null;
+    }
     return if (index != self.lines.items.len) return self.lines.items[index - 1] else return null;
 }
 
@@ -87,12 +92,6 @@ pub fn ensureLinesLoaded(self: *DebugInfo) !void {
     const new_lines = try self.dwarf.allNonLoadedLines(self.arena.allocator());
     try self.lines.appendSlice(self.arena.allocator(), new_lines);
     std.sort.block(model.Line, self.lines.items, {}, compareLineLessThan);
-
-    // TEST
-    // std.log.debug("Loaded lines:", .{});
-    // for (self.lines.items) |line| {
-    //     std.log.debug("{s}", .{line.file});
-    // }
 }
 
 pub fn lineText(self: *DebugInfo, line: *const model.Line) ![]const u8 {
@@ -134,4 +133,8 @@ fn findNextNewline(source: []const u8, cursor: u64) u64 {
         it += 1;
     }
     return std.math.maxInt(u64);
+}
+
+pub fn allVars(self: *DebugInfo, allocator: std.mem.Allocator, addr: u64) ![]model.Var {
+    return try self.dwarf.allVars(allocator, addr);
 }

@@ -156,6 +156,7 @@ pub fn cont(self: *Process) !void {
         try self.resetBreakpoint(bp);
         self.bp_to_restore = null;
     }
+    log.info("Continuing", .{});
     _ = linux.ptrace(linux.PTRACE.CONT, self.pid, 0, 0, 0);
 }
 

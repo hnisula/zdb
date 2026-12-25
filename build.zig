@@ -27,17 +27,29 @@ pub fn build(b: *std.Build) void {
     const install_test_step = b.step("install_test", "Create test binaries for debugging");
     install_test_step.dependOn(&test_artifact.step);
 
-    // samples
+    // sample1
     const sample1_module = b.createModule(.{
         .root_source_file = b.path("src/samples/sample1.zig"),
         .target = t,
         .optimize = o,
     });
-    const sample1 = b.addExecutable(.{
+    const sample1_exe = b.addExecutable(.{
         .name = "sample1",
         .root_module = sample1_module,
     });
-    b.installArtifact(sample1);
+    b.installArtifact(sample1_exe);
+
+    // bp_func_sample
+    const bp_func_sample_module = b.createModule(.{
+        .root_source_file = b.path("src/samples/bp_func_sample.zig"),
+        .target = t,
+        .optimize = o,
+    });
+    const bp_func_sample_exe = b.addExecutable(.{
+        .name = "bp_func_sample",
+        .root_module = bp_func_sample_module,
+    });
+    b.installArtifact(bp_func_sample_exe);
 
     // run-test
     const run_test_module = b.createModule(.{
@@ -79,7 +91,7 @@ pub fn build(b: *std.Build) void {
     const bp_step = b.step("bp", "Run bp test program");
     bp_step.dependOn(&b.addInstallArtifact(bp_exe, .{}).step);
     bp_step.dependOn(&b.addRunArtifact(bp_exe).step);
-    bp_step.dependOn(&b.addInstallArtifact(sample1, .{}).step);
+    bp_step.dependOn(&b.addInstallArtifact(bp_func_sample_exe, .{}).step);
 
     // check (separate modules so they don't collide with the emitting compiles)
     const check_main = b.createModule(.{ .root_source_file = b.path("src/main.zig"), .target = t, .optimize = o });

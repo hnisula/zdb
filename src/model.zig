@@ -47,3 +47,16 @@ pub const Unit = struct {
 pub const Function = struct {
     name: []const u8,
 };
+
+pub const VarKind = enum {
+    global,
+    local,
+    arg,
+};
+
+pub const Var = struct {
+    name: []const u8,
+    kind: VarKind,
+    type_ref: u64,
+    level: u32,
+};
