@@ -8,14 +8,16 @@ const AT = std.dwarf.AT;
 const RLE = std.dwarf.RLE;
 const TAG = std.dwarf.TAG;
 const FORM = std.dwarf.FORM;
+const ATE = std.dwarf.ATE;
 
 const log = std.log.scoped(.dwarf_info);
 
 elf: std.debug.ElfFile,
 gpa: std.mem.Allocator,
 arena: std.heap.ArenaAllocator,
-abbrevs: std.AutoHashMapUnmanaged(u64, std.AutoHashMapUnmanaged(u64, Abbrev)),
+abbrevs: std.AutoHashMapUnmanaged(u64, std.AutoHashMapUnmanaged(u64, Abbrev)), // cu offset -> type offset -> type
 cus: []Cu,
+types: std.AutoHashMapUnmanaged(u64, std.AutoHashMapUnmanaged(u64, model.Type)), // cu offset -> type offset -> type
 
 const InitError = error{
     NoDwarf,
@@ -94,6 +96,7 @@ pub fn init(io: std.Io, gpa: std.mem.Allocator, binary_path: []const u8) !DwarfI
         .arena = arena,
         .abbrevs = .empty,
         .cus = &.{},
+        .types = .empty,
     };
 
     const dies = dwarf.sections.get(.debug_info).slice orelse return DwarfError.MissingDebugInfo;
@@ -417,9 +420,12 @@ const DwarfError = error{
     Unsupported,
     MissingDebugInfo,
     CuNotFound,
+    DieNotFound,
+    AbbrevsNotFound,
     AttributeNotFound,
 };
 
+// NOTE: The attributes' values are not set and should be resolved by caller and set them from the `out_raw_form_values` slice
 fn readDie(
     self: *DwarfInfo,
     context: *ParseContext,
@@ -558,14 +564,7 @@ fn resolveFormValue(raw_value: FormValueRaw, dwarf: *const std.debug.Dwarf, attr
         },
         .block, .exprloc => |value| .{ .block = value },
         .ref => |value| .{ .die_offset = header.offset + value },
-        .ref_addr => |value| {
-            const offset = std.mem.readVarInt(
-                u64,
-                dwarf.sections.get(SectionId.debug_info).slice.?[value..][0..header.offset_size],
-                builtin.cpu.arch.endian(),
-            );
-            return .{ .die_offset = offset };
-        },
+        .ref_addr => |value| .{ .die_offset = value },
         .sec_offset => |value| .{ .sec_offset = value },
         .loclistx => |value| {
             const loclists_base = attrs.loclists_base orelse return DwarfError.Unsupported;
@@ -632,14 +631,11 @@ fn readCu(self: *DwarfInfo, cursor: *Cursor) !Cu {
     defer context.attr_scratch.deinit(self.gpa);
     defer context.die_scratch.deinit(self.gpa);
     var raw_form_values: []FormValueRaw = undefined;
-    const die = try self.readDie(&context, abbrevs, cursor, false, &raw_form_values) orelse return DwarfError.Unknown;
+    var die = try self.readDie(&context, abbrevs, cursor, false, &raw_form_values) orelse return DwarfError.Unknown;
     defer self.arena.allocator().free(raw_form_values);
     const cu_attrs = try extractCuBaseAttrs(&die, raw_form_values, &self.elf.dwarf.?, &header);
     context.cu_attrs = &cu_attrs;
-
-    for (0..raw_form_values.len) |i| {
-        die.attrs[i].value = try resolveFormValue(raw_form_values[i], &self.elf.dwarf.?, &cu_attrs, &header);
-    }
+    try self.resolveDieAttrFormValues(&die, raw_form_values, &cu_attrs, &header);
 
     var cu: Cu = .{
         .header = header,
@@ -651,6 +647,18 @@ fn readCu(self: *DwarfInfo, cursor: *Cursor) !Cu {
     cu.ranges = try self.resolveRanges(&cu, die.attrs);
 
     return cu;
+}
+
+fn resolveDieAttrFormValues(
+    self: *DwarfInfo,
+    die: *Die,
+    raw_form_values: []FormValueRaw,
+    cu_attrs: *const CuAttrs,
+    header: *const CuHeader,
+) !void {
+    for (0..raw_form_values.len) |i| {
+        die.attrs[i].value = try resolveFormValue(raw_form_values[i], &self.elf.dwarf.?, cu_attrs, header);
+    }
 }
 
 const CuAttrs = struct {
@@ -1231,26 +1239,36 @@ pub fn allVars(self: *DwarfInfo, allocator: std.mem.Allocator, addr: u64) ![]mod
     defer context.attr_scratch.deinit(self.gpa);
     defer context.die_scratch.deinit(self.gpa);
 
-    var vars: std.ArrayList(model.Var) = .empty;
+    var vars: std.ArrayList(VarDwarf) = .empty;
     defer vars.deinit(allocator);
     try self.walkDiesForVars(&context, allocator, cu.?, addr, &cu.?.die, &vars, 0);
-    var selected_vars = try allocator.alloc(model.Var, vars.items.len);
-    defer allocator.free(selected_vars);
     var selected_len: u32 = 0;
+    var out_vars = try allocator.alloc(model.Var, vars.items.len);
+    var i: u64 = 0;
 
-    outer: for (vars.items) |v| {
-        for (selected_vars[0..selected_len]) |existing| {
+    outer: while (i < vars.items.len) : (i += 1) {
+        const v = vars.items[i];
+        for (out_vars[0..selected_len]) |existing| {
             if (std.mem.eql(u8, v.name, existing.name) and v.level < existing.level) {
                 continue :outer;
             }
         }
 
-        selected_vars[selected_len] = v;
+        const var_type = try self.typeAtOffset(cu.?, v.type_ref);
+        out_vars[selected_len] = .{ .name = v.name, .kind = v.kind, .level = v.level, .type = var_type };
         selected_len += 1;
     }
 
-    return try allocator.dupe(model.Var, selected_vars[0..selected_len]);
+    return out_vars;
 }
+
+// TODO: Rename!
+const VarDwarf = struct {
+    name: []const u8,
+    kind: model.VarKind,
+    type_ref: u64,
+    level: u32,
+};
 
 fn walkDiesForVars(
     self: *DwarfInfo,
@@ -1259,7 +1277,7 @@ fn walkDiesForVars(
     cu: *Cu,
     addr: u64,
     die: *Die,
-    vars: *std.ArrayList(model.Var),
+    vars: *std.ArrayList(VarDwarf),
     level: u32,
 ) !void {
     if (die.children == null) {
@@ -1302,13 +1320,15 @@ fn walkDiesForVars(
         },
         TAG.formal_parameter => {
             const name = findAttr(die.attrs, AT.name) orelse return DwarfError.AttributeNotFound;
+            const type_ref = findAttr(die.attrs, AT.type) orelse return DwarfError.AttributeNotFound;
             log.debug("[{d}] Param (0x{x}) found: {s}", .{ level, TAG.formal_parameter, name.str });
-            try vars.append(allocator, .{ .name = name.str, .kind = .arg, .level = level, .type_ref = 0 });
+            try vars.append(allocator, .{ .name = name.str, .kind = .arg, .level = level, .type_ref = type_ref.die_offset });
         },
         TAG.variable => {
             const name = findAttr(die.attrs, AT.name) orelse return DwarfError.AttributeNotFound;
+            const type_ref = findAttr(die.attrs, AT.type) orelse return DwarfError.AttributeNotFound;
             log.debug("[{d}] Variable (0x{x}) found: {s}", .{ level, TAG.variable, name.str });
-            try vars.append(allocator, .{ .name = name.str, .kind = .local, .level = level, .type_ref = 0 });
+            try vars.append(allocator, .{ .name = name.str, .kind = .local, .level = level, .type_ref = type_ref.die_offset });
         },
         else => {},
     }
@@ -1323,6 +1343,12 @@ fn createParseContext(self: *DwarfInfo, header: *const CuHeader, attrs: *CuAttrs
     };
 }
 
+// Should perhaps be turned into a type with init() and deinit() by now
+fn destroyParseContext(self: *DwarfInfo, parse_context: *ParseContext) void {
+    parse_context.attr_scratch.deinit(self.gpa);
+    parse_context.die_scratch.deinit(self.gpa);
+}
+
 fn findAttr(attrs: []Attribute, tag: u64) ?FormValue {
     for (attrs) |attr| {
         if (attr.attr == tag) {
@@ -1330,4 +1356,50 @@ fn findAttr(attrs: []Attribute, tag: u64) ?FormValue {
         }
     }
     return null;
+}
+
+fn typeAtOffset(self: *DwarfInfo, cu: *Cu, offset: u64) !*model.Type {
+    const cu_entry = try self.types.getOrPut(self.arena.allocator(), cu.header.offset);
+    if (!cu_entry.found_existing) {
+        cu_entry.value_ptr.* = .empty;
+    }
+    var cu_types = cu_entry.value_ptr.*;
+    const type_entry = try cu_types.getOrPut(self.arena.allocator(), offset);
+    if (!type_entry.found_existing) {
+        type_entry.value_ptr.* = try self.readType(cu, offset);
+    }
+    return type_entry.value_ptr;
+}
+
+fn readType(self: *DwarfInfo, cu: *Cu, offset: u64) !model.Type {
+    var cursor: Cursor = .{ .data = self.elf.dwarf.?.sections.get(SectionId.debug_info).slice.?, .offset = offset };
+    const abbrevs = self.abbrevs.get(cu.header.debug_abbrev_offset) orelse return DwarfError.AbbrevsNotFound;
+    var context = try self.createParseContext(&cu.header, &cu.attrs);
+    defer self.destroyParseContext(&context);
+    var raw_values: []FormValueRaw = undefined;
+    var die = try self.readDie(&context, &abbrevs, &cursor, true, &raw_values) orelse return DwarfError.DieNotFound;
+    try self.resolveDieAttrFormValues(&die, raw_values, &cu.attrs, &cu.header);
+
+    switch (die.tag) {
+        TAG.base_type => {
+            const name = findAttr(die.attrs, AT.name) orelse return DwarfError.AttributeNotFound;
+            const byte_size = findAttr(die.attrs, AT.byte_size) orelse return DwarfError.AttributeNotFound;
+            const bit_size = findAttr(die.attrs, AT.bit_size) orelse return DwarfError.AttributeNotFound;
+            const encoding = findAttr(die.attrs, AT.encoding) orelse return DwarfError.AttributeNotFound;
+            return .{
+                .name = name.str,
+                .is_const = false,
+                .kind = .primitive,
+                .members = null,
+                .byte_size = @intCast(byte_size.uint),
+                .bit_size = @intCast(bit_size.uint),
+                .encoding = switch (encoding.uint) {
+                    ATE.signed => .signed,
+                    ATE.unsigned => .unsigned,
+                    else => return DwarfError.Unsupported,
+                },
+            };
+        },
+        else => unreachable,
+    }
 }

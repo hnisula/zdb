@@ -57,6 +57,30 @@ pub const VarKind = enum {
 pub const Var = struct {
     name: []const u8,
     kind: VarKind,
-    type_ref: u64,
+    type: *const Type,
     level: u32,
+};
+
+pub const TypeKind = enum {
+    primitive,
+    @"struct",
+    @"enum",
+    @"union",
+    array,
+    function,
+};
+
+pub const TypeEncoding = enum {
+    signed,
+    unsigned,
+};
+
+pub const Type = struct {
+    name: []const u8,
+    kind: TypeKind,
+    bit_size: u32,
+    byte_size: u16,
+    is_const: bool,
+    members: ?[]Type,
+    encoding: TypeEncoding,
 };

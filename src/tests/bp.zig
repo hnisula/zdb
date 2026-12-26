@@ -31,6 +31,10 @@ pub fn main(init: std.process.Init) !void {
     const vars = try session.allVars(init.gpa, stop_info.addr);
     defer init.gpa.free(vars);
 
+    for (vars) |v| {
+        log.debug("var {s} ({s})", .{v.name, v.type.name});
+    }
+
     try session.removeBreakpoint(loc);
 
     try session.cont();
