@@ -4,6 +4,7 @@ const Process = @import("Process.zig");
 const DebugInfo = @import("DebugInfo.zig");
 const model = @import("model.zig");
 const StopReason = model.StopReason;
+const OtherContext = @import("OtherContext.zig");
 
 const Session = @This();
 
@@ -138,5 +139,6 @@ pub fn lineForAddr(self: *Session, addr: u64) !?model.Line {
 }
 
 pub fn allVars(self: *Session, allocator: std.mem.Allocator, addr: u64) ![]model.Var {
-    return try self.debug_info.allVars(allocator, addr);
+    const mem_ctx: OtherContext = .{ . frame_base = 0, .regs = self.process.readRegs(self.process.pid) };
+    return try self.debug_info.allVars(allocator, &mem_ctx, addr);
 }

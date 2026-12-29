@@ -1,6 +1,9 @@
 const std = @import("std");
 const builtin = @import("builtin");
+
 const model = @import("model.zig");
+const OtherContext = @import("OtherContext.zig");
+
 const DwarfInfo = @This();
 
 const SectionId = std.debug.Dwarf.Section.Id;
@@ -9,6 +12,7 @@ const RLE = std.dwarf.RLE;
 const TAG = std.dwarf.TAG;
 const FORM = std.dwarf.FORM;
 const ATE = std.dwarf.ATE;
+const OP = std.dwarf.OP;
 
 const log = std.log.scoped(.dwarf_info);
 
@@ -1228,7 +1232,7 @@ pub fn allNonLoadedLines(self: *DwarfInfo, allocator: std.mem.Allocator) ![]mode
 }
 
 // NOTE: Caller owns the returned slice and must free it
-pub fn allVars(self: *DwarfInfo, allocator: std.mem.Allocator, addr: u64) ![]model.Var {
+pub fn allVars(self: *DwarfInfo, allocator: std.mem.Allocator, mem_ctx: *OtherContext, addr: u64) ![]model.Var {
     const cu = self.getCu(addr);
 
     if (cu == null) {
@@ -1241,7 +1245,7 @@ pub fn allVars(self: *DwarfInfo, allocator: std.mem.Allocator, addr: u64) ![]mod
 
     var vars: std.ArrayList(VarDwarf) = .empty;
     defer vars.deinit(allocator);
-    try self.walkDiesForVars(&context, allocator, cu.?, addr, &cu.?.die, &vars, 0);
+    try self.walkDiesForVars(&context, allocator, mem_ctx, cu.?, addr, &cu.?.die, &vars, 0);
     var selected_len: u32 = 0;
     var out_vars = try allocator.alloc(model.Var, vars.items.len);
     var i: u64 = 0;
@@ -1255,7 +1259,7 @@ pub fn allVars(self: *DwarfInfo, allocator: std.mem.Allocator, addr: u64) ![]mod
         }
 
         const var_type = try self.typeAtOffset(cu.?, v.type_ref);
-        out_vars[selected_len] = .{ .name = v.name, .kind = v.kind, .level = v.level, .type = var_type };
+        out_vars[selected_len] = .{ .name = v.name, .kind = v.kind, .level = v.level, .type = var_type, .value = "hej dummy value" };
         selected_len += 1;
     }
 
@@ -1274,6 +1278,7 @@ fn walkDiesForVars(
     self: *DwarfInfo,
     context: *ParseContext,
     allocator: std.mem.Allocator,
+    mem_ctx: *OtherContext,
     cu: *Cu,
     addr: u64,
     die: *Die,
@@ -1314,13 +1319,25 @@ fn walkDiesForVars(
                 }
 
                 for (die.children.?) |*child| {
-                    try self.walkDiesForVars(context, allocator, cu, addr, child, vars, level + 1);
+                    try self.walkDiesForVars(context, allocator, mem_ctx, cu, addr, child, vars, level + 1);
                 }
             }
         },
         TAG.formal_parameter => {
             const name = findAttr(die.attrs, AT.name) orelse return DwarfError.AttributeNotFound;
             const type_ref = findAttr(die.attrs, AT.type) orelse return DwarfError.AttributeNotFound;
+            const loc = findAttr(die.attrs, AT.location);
+
+            if (loc) |l| {
+                switch (l) {
+                    .block => |exprloc| {
+                        const t = exprloc;
+                        _ = t;
+                    },
+                    else => return DwarfError.Unsupported,
+                }
+            }
+
             log.debug("[{d}] Param (0x{x}) found: {s}", .{ level, TAG.formal_parameter, name.str });
             try vars.append(allocator, .{ .name = name.str, .kind = .arg, .level = level, .type_ref = type_ref.die_offset });
         },
@@ -1401,5 +1418,54 @@ fn readType(self: *DwarfInfo, cu: *Cu, offset: u64) !model.Type {
             };
         },
         else => unreachable,
+    }
+}
+
+const ExprStackEntry = union(enum) {
+    uint: u64,
+    fp: f64,
+};
+
+fn runLocationProgram(self: *DwarfInfo, ctx: *OtherContext, cu: *Cu, bytecode: []const u8) void {
+    const arena: std.heap.ArenaAllocator = .init(self.gpa);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var cursor: Cursor = .{ .data = bytecode, .offset = 0 };
+    var stack: std.ArrayList(ExprStackEntry) = .empty;
+    var prev: ExprStackEntry = undefined;
+    var prev_op: u8 = 0;
+
+    while (cursor.offset < bytecode.len) {
+        const opcode = cursor.readUBytes(1);
+        switch (opcode) {
+            OP.addr => stack.append(alloc, .{ .uint = cursor.readUBytes(cu.header.addr_size) }),
+            OP.breg0...OP.breg31 => |v| stack.append(alloc, .{ .uint = ctx.readReg(v - OP.breg0) + cursor.readSleb128() }),
+            OP.bregx => stack.append(alloc, .{ .uint = ctx.readReg(cursor.readUleb128()) + cursor.readSleb128() }),
+            OP.const1s => stack.append(alloc, .{ .uint = cursor.readBytes(1) }),
+            OP.const1u => stack.append(alloc, .{ .uint = cursor.readUBytes(1) }),
+            OP.const2s => stack.append(alloc, .{ .uint = cursor.readBytes(2) }),
+            OP.const2u => stack.append(alloc, .{ .uint = cursor.readUBytes(2) }),
+            OP.const4s => stack.append(alloc, .{ .uint = cursor.readBytes(4) }),
+            OP.const4u => stack.append(alloc, .{ .uint = cursor.readUBytes(4) }),
+            OP.const8s => stack.append(alloc, .{ .uint = cursor.readBytes(8) }),
+            OP.const8u => stack.append(alloc, .{ .uint = cursor.readUBytes(8) }),
+            OP.consts => stack.append(alloc, .{ .uint = cursor.readSleb128() }),
+            OP.constu => stack.append(alloc, .{ .uint = cursor.readUleb128() }),
+            OP.deref => stack.append(alloc, .{ .uint = ctx.readMemU64(stack.pop(), 8) }),
+            OP.deref_size => stack.append(alloc, .{ .uint = ctx.readMemU64(stack.pop(), cursor.UBytes(1)) }),
+            OP.fbreg => stack.append(alloc, .{ .uint = ctx.frame_base + cursor.readSleb128() }),
+            OP.lit0...OP.lit31 => |v| stack.append(alloc, .{ .uint = v - OP.lit0 }),
+            OP.plus_uconst => stack.append(alloc, .{ .uint = stack.pop() + cursor.readUleb128() }),
+            OP.plus => stack.append(alloc, .{ .uint = stack.pop() + stack.pop() }),
+            OP.minus => stack.append(alloc, .{ .uint = stack.pop() - stack.pop() }),
+            OP.mul => stack.append(alloc, .{ .uint = stack.pop() * stack.pop() }),
+            OP.@"and" => stack.append(alloc, .{ .uint = stack.pop() & stack.pop() }),
+            OP.@"or" => stack.append(alloc, .{ .uint = stack.pop() | stack.pop() }),
+            OP.shl => stack.append(alloc, .{ .uint = stack.pop() << stack.pop() }),
+            OP.reg0...OP.reg31 => |v| prev = .{ .uint = ctx.readReg(v - OP.reg0) },
+            OP.regx => prev = .{ .uint = ctx.readReg(cursor.readUleb128()) },
+            else => return DwarfError.Unsupported,
+        }
+        prev_op = opcode;
     }
 }
