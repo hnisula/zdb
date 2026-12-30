@@ -2,6 +2,8 @@ const std = @import("std");
 const model = @import("model.zig");
 const DwarfInfo = @import("DwarfInfo.zig");
 
+const FrameContext = @import("FrameContext.zig");
+
 const DebugInfo = @This();
 
 const log = std.log.scoped(.debug_info);
@@ -135,6 +137,6 @@ fn findNextNewline(source: []const u8, cursor: u64) u64 {
     return std.math.maxInt(u64);
 }
 
-pub fn allVars(self: *DebugInfo, allocator: std.mem.Allocator, addr: u64) ![]model.Var {
-    return try self.dwarf.allVars(allocator, addr);
+pub fn allVars(self: *DebugInfo, allocator: std.mem.Allocator, frame_ctx: *const FrameContext, addr: u64) ![]model.Var {
+    return try self.dwarf.allVars(allocator, frame_ctx, addr);
 }

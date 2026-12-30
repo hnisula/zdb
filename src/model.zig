@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 
 pub const StopReason = union(enum) {
     stopped,
@@ -59,6 +60,8 @@ pub const Var = struct {
     kind: VarKind,
     type: *const Type,
     level: u32,
+    value: []const u8, // TODO: Fix after knowing better
+
 };
 
 pub const TypeKind = enum {
@@ -83,4 +86,27 @@ pub const Type = struct {
     is_const: bool,
     members: ?[]Type,
     encoding: TypeEncoding,
+};
+
+pub const Registers = switch (builtin.cpu.arch) {
+    .x86_64 => struct {
+        rax: u64,
+        rbx: u64,
+        rcx: u64,
+        rdx: u64,
+        rbp: u64,
+        rsi: u64,
+        rdi: u64,
+        rsp: u64,
+        r8: u64,
+        r9: u64,
+        r10: u64,
+        r11: u64,
+        r12: u64,
+        r13: u64,
+        r14: u64,
+        r15: u64,
+        rip: u64,
+    },
+    else => unreachable,
 };
