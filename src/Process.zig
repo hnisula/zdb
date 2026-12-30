@@ -204,11 +204,29 @@ pub fn getStopSignal(self: *const Process) !StopSignal {
     };
 }
 
-pub fn readRegs(pid: i64) !GpRegs {
+pub fn readRegs(self: *Process) !model.Registers{
     var native_regs: NativeRegs = undefined;
-    const rc = linux.ptrace(linux.PTRACE.GETREGS, @intCast(pid), 0, @intFromPtr(&native_regs), 0);
+    const rc = linux.ptrace(linux.PTRACE.GETREGS, @intCast(self.pid), 0, @intFromPtr(&native_regs), 0);
     return switch (std.posix.errno(rc)) {
-        .SUCCESS => .{ .pc = native_regs.rip, .sp = native_regs.rsp, .fp = native_regs.rbp, .native = native_regs },
+        .SUCCESS => .{
+            .rax = native_regs.rax,
+            .rbx = native_regs.rbx,
+            .rcx = native_regs.rcx,
+            .rdx = native_regs.rdx,
+            .rbp = native_regs.rbp,
+            .rsi = native_regs.rsi,
+            .rdi = native_regs.rdi,
+            .rsp = native_regs.rsp,
+            .r8 = native_regs.r8,
+            .r9 = native_regs.r9,
+            .r10 = native_regs.r10,
+            .r11 = native_regs.r11,
+            .r12 = native_regs.r12,
+            .r13 = native_regs.r13,
+            .r14 = native_regs.r14,
+            .r15 = native_regs.r15,
+            .rip = native_regs.rip,
+        },
         .FAULT => RegsError.Fault,
         .INVAL => RegsError.InvalidArgs,
         .IO => RegsError.Io,
@@ -216,21 +234,6 @@ pub fn readRegs(pid: i64) !GpRegs {
         .SRCH => RegsError.NoStoppedProcess,
         else => RegsError.Unknown,
     };
-}
-
-pub fn readPc(process: *const Process) !u64 {
-    const regs = try readRegs(process.pid);
-    return regs.pc;
-}
-
-pub fn readSp(process: *const Process) !u64 {
-    const regs = try readRegs(process.pid);
-    return regs.sp;
-}
-
-pub fn readFp(process: *const Process) !u64 {
-    const regs = try readRegs(process.pid);
-    return regs.fp;
 }
 
 const GpRegs = struct {

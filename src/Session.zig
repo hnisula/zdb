@@ -4,7 +4,7 @@ const Process = @import("Process.zig");
 const DebugInfo = @import("DebugInfo.zig");
 const model = @import("model.zig");
 const StopReason = model.StopReason;
-const OtherContext = @import("OtherContext.zig");
+const FrameContext = @import("FrameContext.zig");
 
 const Session = @This();
 
@@ -62,7 +62,7 @@ pub fn waitForStop(self: *Session) !StopInfo {
     var addr: u64 = 0;
 
     if (reason == .stopped) {
-        addr = try self.process.readPc();
+        addr = (try self.process.readRegs()).rip;
     }
 
     return .{ .addr = addr, .reason = reason };
@@ -139,6 +139,6 @@ pub fn lineForAddr(self: *Session, addr: u64) !?model.Line {
 }
 
 pub fn allVars(self: *Session, allocator: std.mem.Allocator, addr: u64) ![]model.Var {
-    const mem_ctx: OtherContext = .{ . frame_base = 0, .regs = self.process.readRegs(self.process.pid) };
-    return try self.debug_info.allVars(allocator, &mem_ctx, addr);
+    const frame_ctx: FrameContext = .{ .frame_base = 0, .regs = try self.process.readRegs() };
+    return try self.debug_info.allVars(allocator, &frame_ctx, addr);
 }

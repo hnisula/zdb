@@ -2,7 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 
 const model = @import("model.zig");
-const OtherContext = @import("OtherContext.zig");
+const FrameContext = @import("FrameContext.zig");
 
 const DwarfInfo = @This();
 
@@ -1232,7 +1232,7 @@ pub fn allNonLoadedLines(self: *DwarfInfo, allocator: std.mem.Allocator) ![]mode
 }
 
 // NOTE: Caller owns the returned slice and must free it
-pub fn allVars(self: *DwarfInfo, allocator: std.mem.Allocator, mem_ctx: *OtherContext, addr: u64) ![]model.Var {
+pub fn allVars(self: *DwarfInfo, allocator: std.mem.Allocator, frame_ctx: *const FrameContext, addr: u64) ![]model.Var {
     const cu = self.getCu(addr);
 
     if (cu == null) {
@@ -1245,7 +1245,7 @@ pub fn allVars(self: *DwarfInfo, allocator: std.mem.Allocator, mem_ctx: *OtherCo
 
     var vars: std.ArrayList(VarDwarf) = .empty;
     defer vars.deinit(allocator);
-    try self.walkDiesForVars(&context, allocator, mem_ctx, cu.?, addr, &cu.?.die, &vars, 0);
+    try self.walkDiesForVars(&context, allocator, frame_ctx, cu.?, addr, &cu.?.die, &vars, 0);
     var selected_len: u32 = 0;
     var out_vars = try allocator.alloc(model.Var, vars.items.len);
     var i: u64 = 0;
@@ -1278,7 +1278,7 @@ fn walkDiesForVars(
     self: *DwarfInfo,
     context: *ParseContext,
     allocator: std.mem.Allocator,
-    mem_ctx: *OtherContext,
+    frame_ctx: *const FrameContext,
     cu: *Cu,
     addr: u64,
     die: *Die,
@@ -1319,7 +1319,7 @@ fn walkDiesForVars(
                 }
 
                 for (die.children.?) |*child| {
-                    try self.walkDiesForVars(context, allocator, mem_ctx, cu, addr, child, vars, level + 1);
+                    try self.walkDiesForVars(context, allocator, frame_ctx, cu, addr, child, vars, level + 1);
                 }
             }
         },
@@ -1426,7 +1426,7 @@ const ExprStackEntry = union(enum) {
     fp: f64,
 };
 
-fn runLocationProgram(self: *DwarfInfo, ctx: *OtherContext, cu: *Cu, bytecode: []const u8) void {
+fn runLocationProgram(self: *DwarfInfo, ctx: *FrameContext, cu: *Cu, bytecode: []const u8) void {
     const arena: std.heap.ArenaAllocator = .init(self.gpa);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -1439,8 +1439,8 @@ fn runLocationProgram(self: *DwarfInfo, ctx: *OtherContext, cu: *Cu, bytecode: [
         const opcode = cursor.readUBytes(1);
         switch (opcode) {
             OP.addr => stack.append(alloc, .{ .uint = cursor.readUBytes(cu.header.addr_size) }),
-            OP.breg0...OP.breg31 => |v| stack.append(alloc, .{ .uint = ctx.readReg(v - OP.breg0) + cursor.readSleb128() }),
-            OP.bregx => stack.append(alloc, .{ .uint = ctx.readReg(cursor.readUleb128()) + cursor.readSleb128() }),
+            OP.breg0...OP.breg31 => |v| stack.append(alloc, .{ .uint = intToReg(ctx.regs, v - OP.breg0) + cursor.readSleb128() }),
+            OP.bregx => stack.append(alloc, .{ .uint = intToReg(ctx.regs, cursor.readUleb128()) + cursor.readSleb128() }),
             OP.const1s => stack.append(alloc, .{ .uint = cursor.readBytes(1) }),
             OP.const1u => stack.append(alloc, .{ .uint = cursor.readUBytes(1) }),
             OP.const2s => stack.append(alloc, .{ .uint = cursor.readBytes(2) }),
@@ -1462,10 +1462,33 @@ fn runLocationProgram(self: *DwarfInfo, ctx: *OtherContext, cu: *Cu, bytecode: [
             OP.@"and" => stack.append(alloc, .{ .uint = stack.pop() & stack.pop() }),
             OP.@"or" => stack.append(alloc, .{ .uint = stack.pop() | stack.pop() }),
             OP.shl => stack.append(alloc, .{ .uint = stack.pop() << stack.pop() }),
-            OP.reg0...OP.reg31 => |v| prev = .{ .uint = ctx.readReg(v - OP.reg0) },
-            OP.regx => prev = .{ .uint = ctx.readReg(cursor.readUleb128()) },
+            OP.reg0...OP.reg31 => |v| prev = .{ .uint = intToReg(ctx.regs, v - OP.reg0) },
+            OP.regx => prev = .{ .uint = intToReg(ctx.regs, cursor.readUleb128()) },
             else => return DwarfError.Unsupported,
         }
         prev_op = opcode;
     }
+}
+
+fn intToReg(regs: *model.Registers, reg_nr: u8) u64 {
+    return switch (reg_nr) {
+        0 => regs.rax,
+        1 => regs.rdx,
+        2 => regs.rcx,
+        3 => regs.rbx,
+        4 => regs.rsi,
+        5 => regs.rdi,
+        6 => regs.rbp,
+        7 => regs.rsp,
+        8 => regs.r8,
+        9 => regs.r9,
+        10 => regs.r10,
+        11 => regs.r11,
+        12 => regs.r12,
+        13 => regs.r13,
+        14 => regs.r14,
+        15 => regs.r15,
+        16 => regs.rip,
+        else => unreachable,
+    };
 }
